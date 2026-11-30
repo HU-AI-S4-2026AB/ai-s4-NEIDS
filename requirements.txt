@@ -1,0 +1,5 @@
+cameratransform
+geopandas
+shapely
+owslib
+rasterio
