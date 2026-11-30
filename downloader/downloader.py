@@ -9,6 +9,7 @@ import geopandas as gpd
 import pandas as pd
 
 from PIL import Image
+
 Image.MAX_IMAGE_PIXELS = None
 
 
@@ -21,10 +22,12 @@ class CyclomediaDownloader:
     Cyclorama support will be added in future releases.
     """
 
-    def __init__(self,
-                 username: str,
-                 password: str,
-                 obliquefolder: str = "../data/oblique"):
+    def __init__(
+        self,
+        username: str,
+        password: str,
+        obliquefolder: str = "../../data/oblique_images",
+    ):
         """
         Initialize the Cyclomedia Downloader
 
@@ -38,7 +41,7 @@ class CyclomediaDownloader:
         self.password = password
         self.auth = HTTPBasicAuth(username, password)
 
-        #check if obliquefolder exists, if not create it
+        # check if obliquefolder exists, if not create it
         if not os.path.exists(obliquefolder):
             os.makedirs(obliquefolder)
         if not os.path.exists(obliquefolder + "/tiles"):
@@ -52,19 +55,27 @@ class CyclomediaDownloader:
 
             # Create empty recording layer with schema
             recording_gdf = gpd.GeoDataFrame(
-                {'imageId': []},
-                geometry=gpd.GeoSeries([], crs='EPSG:28992'),
-                crs='EPSG:28992'
+                {"imageId": []},
+                geometry=gpd.GeoSeries([], crs="EPSG:28992"),
+                crs="EPSG:28992",
             )
-            recording_gdf.to_file(obliquefolder + "/oblique_metadata.gpkg", layer='recording', driver="GPKG")
+            recording_gdf.to_file(
+                obliquefolder + "/oblique_metadata.gpkg",
+                layer="recording",
+                driver="GPKG",
+            )
 
             # Create empty footprint layer with schema
             footprint_gdf = gpd.GeoDataFrame(
-                {'imageId': []},
-                geometry=gpd.GeoSeries([], crs='EPSG:28992'),
-                crs='EPSG:28992'
+                {"imageId": []},
+                geometry=gpd.GeoSeries([], crs="EPSG:28992"),
+                crs="EPSG:28992",
             )
-            footprint_gdf.to_file(obliquefolder + "/oblique_metadata.gpkg", layer='footprint', driver="GPKG")
+            footprint_gdf.to_file(
+                obliquefolder + "/oblique_metadata.gpkg",
+                layer="footprint",
+                driver="GPKG",
+            )
 
         self.oblique_metadata = obliquefolder + "/oblique_metadata.gpkg"
 
@@ -82,6 +93,7 @@ class CyclomediaDownloader:
 
         # check if image exists in tile directory
         import os
+
         tile_path = f"{self.oblique_tile_dir}/{image_id}.jpeg"
         if not os.path.exists(tile_path):
             return False
@@ -91,10 +103,15 @@ class CyclomediaDownloader:
             return False
 
         import geopandas as gpd
-        recording = gpd.read_file(self.oblique_metadata, layer='recording', where=f"imageId='{image_id}'")
+
+        recording = gpd.read_file(
+            self.oblique_metadata, layer="recording", where=f"imageId='{image_id}'"
+        )
         if recording.empty:
             return False
-        footprint = gpd.read_file(self.oblique_metadata, layer='footprint', where=f"imageId='{image_id}'")
+        footprint = gpd.read_file(
+            self.oblique_metadata, layer="footprint", where=f"imageId='{image_id}'"
+        )
         if footprint.empty:
             return False
 
@@ -116,7 +133,6 @@ class CyclomediaDownloader:
 
         # Disable decompression bomb warning for large oblique images
 
-
         def download_tile(x, y):
             """Download a single tile"""
             url = f"https://atlasapi.cyclomedia.com/image/oblique/tiles/Tiles/{image_id}/6/{x}/{y}"
@@ -137,8 +153,9 @@ class CyclomediaDownloader:
         tiles = []
         with ThreadPoolExecutor(max_workers=50) as executor:
             # Submit all tasks
-            future_to_coords = {executor.submit(download_tile, x, y): (x, y)
-                                for x, y in tile_coords}
+            future_to_coords = {
+                executor.submit(download_tile, x, y): (x, y) for x, y in tile_coords
+            }
 
             # Collect results as they complete
             for future in as_completed(future_to_coords):
@@ -154,7 +171,7 @@ class CyclomediaDownloader:
         tiles.sort(key=lambda t: (t[1], t[0]))
         tiles = [tile[2] for tile in tiles]
 
-        full_image = Image.new('RGB', (28 * 512, 21 * 512))
+        full_image = Image.new("RGB", (28 * 512, 21 * 512))
 
         # Paste each tile
         for idx, tile_data in enumerate(tiles):
@@ -173,7 +190,9 @@ class CyclomediaDownloader:
         # return file path
         return f"{self.oblique_tile_dir}/{image_id}.jpeg"
 
-    def get_oblique_recordings(self, geometry) -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
+    def get_oblique_recordings(
+        self, geometry
+    ) -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
         """
         Fetches the best oblique for a given geometry
 
@@ -190,10 +209,12 @@ class CyclomediaDownloader:
         import requests
 
         # check if geometry is either a (multi) point or a polygon
-        if geometry.geom_type not in ['Point', 'MultiPoint', 'Polygon', 'MultiPolygon']:
-            raise ValueError("Geometry must be a Point, MultiPoint, Polygon, or MultiPolygon")
+        if geometry.geom_type not in ["Point", "MultiPoint", "Polygon", "MultiPolygon"]:
+            raise ValueError(
+                "Geometry must be a Point, MultiPoint, Polygon, or MultiPolygon"
+            )
         # convert geometry to weighted centroid if polygon or multipoint
-        if geometry.geom_type in ['Polygon', 'MultiPolygon', 'MultiPoint']:
+        if geometry.geom_type in ["Polygon", "MultiPolygon", "MultiPoint"]:
             centroid = geometry.centroid
         else:
             centroid = geometry
@@ -210,8 +231,8 @@ class CyclomediaDownloader:
             "version": "1.1.0",
             "request": "GetFeature",
             "typename": "atlas:ObliqueImage",
-            'srsname': 'EPSG:28992',
-            "filter": f"<Filter><And><BBOX><gml:Envelope srsName='EPSG:28992'><gml:lowerCorner>{minx} {miny}</gml:lowerCorner><gml:upperCorner>{maxx} {maxy}</gml:upperCorner></gml:Envelope></BBOX><PropertyIsNull><PropertyName>expiredAt</PropertyName></PropertyIsNull></And></Filter>"
+            "srsname": "EPSG:28992",
+            "filter": f"<Filter><And><BBOX><gml:Envelope srsName='EPSG:28992'><gml:lowerCorner>{minx} {miny}</gml:lowerCorner><gml:upperCorner>{maxx} {maxy}</gml:upperCorner></gml:Envelope></BBOX><PropertyIsNull><PropertyName>expiredAt</PropertyName></PropertyIsNull></And></Filter>",
         }
 
         response = requests.get(wfs, auth=self.auth, params=params, timeout=45)
@@ -222,17 +243,17 @@ class CyclomediaDownloader:
 
         # Define namespaces
         ns = {
-            'gml': 'http://www.opengis.net/gml',
-            'atlas': 'http://www.cyclomedia.com/atlas'
+            "gml": "http://www.opengis.net/gml",
+            "atlas": "http://www.cyclomedia.com/atlas",
         }
 
         # Extract features
         recording_features = []
         footprint_features = []
 
-        for feature in root.findall('.//atlas:ObliqueImage', ns):
+        for feature in root.findall(".//atlas:ObliqueImage", ns):
             # Recording location (camera position) - 2D point
-            rec_pos = feature.find('.//atlas:recordingLocation/gml:Point/gml:pos', ns)
+            rec_pos = feature.find(".//atlas:recordingLocation/gml:Point/gml:pos", ns)
             if rec_pos is not None:
                 coords = list(map(float, rec_pos.text.split()))
                 recording_point = Point(coords[0], coords[1])
@@ -240,7 +261,7 @@ class CyclomediaDownloader:
                 recording_point = None
 
             # Footprint centre - 2D point
-            centre_pos = feature.find('.//atlas:footprintCentre/gml:Point/gml:pos', ns)
+            centre_pos = feature.find(".//atlas:footprintCentre/gml:Point/gml:pos", ns)
             if centre_pos is not None:
                 coords = list(map(float, centre_pos.text.split()))
                 centre_point = Point(coords[0], coords[1])
@@ -248,28 +269,32 @@ class CyclomediaDownloader:
                 centre_point = None
 
             # Footprint polygon - 3D polygon
-            footprint_coords = feature.find('.//atlas:footprint//gml:posList', ns)
+            footprint_coords = feature.find(".//atlas:footprint//gml:posList", ns)
             if footprint_coords is not None:
                 coords_list = list(map(float, footprint_coords.text.split()))
                 footprint = Polygon(
-                    [(coords_list[i], coords_list[i + 1], coords_list[i + 2]) for i in range(0, len(coords_list), 3)])
+                    [
+                        (coords_list[i], coords_list[i + 1], coords_list[i + 2])
+                        for i in range(0, len(coords_list), 3)
+                    ]
+                )
             else:
                 footprint = None
 
             # Extract imageId and other attributes
             image_id = None
             recording_data = {
-                'geometry': recording_point,
-                'footprintCentre': centre_point,
+                "geometry": recording_point,
+                "footprintCentre": centre_point,
             }
 
             # Add all other atlas: attributes
             for child in feature:
-                tag = child.tag.replace('{http://www.cyclomedia.com/atlas}', '')
-                if tag not in ['recordingLocation', 'footprintCentre', 'footprint']:
+                tag = child.tag.replace("{http://www.cyclomedia.com/atlas}", "")
+                if tag not in ["recordingLocation", "footprintCentre", "footprint"]:
                     if len(child) == 0:
                         recording_data[tag] = child.text
-                        if tag == 'imageId':
+                        if tag == "imageId":
                             image_id = child.text
                     if child.attrib:
                         for attr, val in child.attrib.items():
@@ -279,56 +304,76 @@ class CyclomediaDownloader:
 
             # Create footprint entry
             if footprint is not None and image_id is not None:
-                footprint_features.append({
-                    'imageId': image_id,
-                    'geometry': footprint
-                })
+                footprint_features.append({"imageId": image_id, "geometry": footprint})
 
         # Create GeoDataFrames
-        recording_gdf = gpd.GeoDataFrame(recording_features, crs='EPSG:28992')
-        #add z value of recording point from recordingHeight attribute
-        recording_gdf['geometry'] = recording_gdf.apply(
-            lambda row: Point(row.geometry.x, row.geometry.y, float(row['recordingHeight'])) if row.geometry is not None else None,
-            axis=1
+        recording_gdf = gpd.GeoDataFrame(recording_features, crs="EPSG:28992")
+        # add z value of recording point from recordingHeight attribute
+        recording_gdf["geometry"] = recording_gdf.apply(
+            lambda row: (
+                Point(row.geometry.x, row.geometry.y, float(row["recordingHeight"]))
+                if row.geometry is not None
+                else None
+            ),
+            axis=1,
         )
-        footprint_gdf = gpd.GeoDataFrame(footprint_features, crs='EPSG:28992')
+        footprint_gdf = gpd.GeoDataFrame(footprint_features, crs="EPSG:28992")
 
         # filter recordings
         recording_gdf = recording_gdf[
-            (recording_gdf['year'] == recording_gdf['year'].max()) &
-            (recording_gdf['zoomlevels'] == '6') &
-            (recording_gdf['pitch'].astype(float) > 40) &
-            (recording_gdf['viewDirection'].isin(['N', 'E', 'S', 'W']))
-            ]
+            (recording_gdf["year"] == recording_gdf["year"].max())
+            & (recording_gdf["zoomlevels"] == "6")
+            & (recording_gdf["pitch"].astype(float) > 40)
+            & (recording_gdf["viewDirection"].isin(["N", "E", "S", "W"]))
+        ]
 
         # filter footprints on contains geometry
-        footprint_gdf = footprint_gdf[footprint_gdf.geometry.apply(lambda x: x.contains(geometry))]
+        footprint_gdf = footprint_gdf[
+            footprint_gdf.geometry.apply(lambda x: x.contains(geometry))
+        ]
 
         # inner join recordings and footprints on imageId
-        recording_gdf = recording_gdf[recording_gdf['imageId'].isin(footprint_gdf['imageId'])]
+        recording_gdf = recording_gdf[
+            recording_gdf["imageId"].isin(footprint_gdf["imageId"])
+        ]
 
         # calculate 3d euclidian distance from recording point to geometry centroid
-        recording_gdf['distance'] = recording_gdf.apply(
-            lambda row: row.geometry.distance(centroid) if row.geometry is not None else float('inf'),
-            axis=1
+        recording_gdf["distance"] = recording_gdf.apply(
+            lambda row: (
+                row.geometry.distance(centroid)
+                if row.geometry is not None
+                else float("inf")
+            ),
+            axis=1,
         )
-        recording_gdf = recording_gdf.loc[recording_gdf.groupby('viewDirection')['distance'].idxmin()]
-        footprint_gdf = footprint_gdf[footprint_gdf['imageId'].isin(recording_gdf['imageId'])]
+        recording_gdf = recording_gdf.loc[
+            recording_gdf.groupby("viewDirection")["distance"].idxmin()
+        ]
+        footprint_gdf = footprint_gdf[
+            footprint_gdf["imageId"].isin(recording_gdf["imageId"])
+        ]
 
-        #upsert footprint_gdf to self.oblique_metadata
-        existing_metadata = gpd.read_file(self.oblique_metadata, layer='footprint')
-        combined_metadata = gpd.GeoDataFrame(pd.concat([existing_metadata, footprint_gdf], ignore_index=True))
-        combined_metadata = combined_metadata.drop_duplicates(subset=['imageId'])
-        combined_metadata.to_file(self.oblique_metadata, layer='footprint', driver='GPKG')
+        # upsert footprint_gdf to self.oblique_metadata
+        existing_metadata = gpd.read_file(self.oblique_metadata, layer="footprint")
+        combined_metadata = gpd.GeoDataFrame(
+            pd.concat([existing_metadata, footprint_gdf], ignore_index=True)
+        )
+        combined_metadata = combined_metadata.drop_duplicates(subset=["imageId"])
+        combined_metadata.to_file(
+            self.oblique_metadata, layer="footprint", driver="GPKG"
+        )
 
         # upsert recording_gdf to self.oblique_metadata
-        existing_recordings = gpd.read_file(self.oblique_metadata, layer='recording')
-        combined_recordings = gpd.GeoDataFrame(pd.concat([existing_recordings, recording_gdf], ignore_index=True))
-        combined_recordings = combined_recordings.drop_duplicates(subset=['imageId'])
-        combined_recordings.to_file(self.oblique_metadata, layer='recording', driver='GPKG')
+        existing_recordings = gpd.read_file(self.oblique_metadata, layer="recording")
+        combined_recordings = gpd.GeoDataFrame(
+            pd.concat([existing_recordings, recording_gdf], ignore_index=True)
+        )
+        combined_recordings = combined_recordings.drop_duplicates(subset=["imageId"])
+        combined_recordings.to_file(
+            self.oblique_metadata, layer="recording", driver="GPKG"
+        )
 
         return recording_gdf, footprint_gdf
-
 
     def crop_from_oblique(self, geometry, imageid, plot=False) -> Image.Image:
         """Crop a geometry from an oblique image.
@@ -346,28 +391,32 @@ class CyclomediaDownloader:
         import numpy as np
 
         # load metadata for imageid
-        gdf = gpd.read_file(self.oblique_metadata, layer='recording', where=f"imageId='{imageid}'")
+        gdf = gpd.read_file(
+            self.oblique_metadata, layer="recording", where=f"imageId='{imageid}'"
+        )
         if gdf.empty:
-            raise ValueError(f"No metadata found for image ID {imageid}, download it first.")
+            raise ValueError(
+                f"No metadata found for image ID {imageid}, download it first."
+            )
         row = gdf.iloc[0]
 
         projection = ct.RectilinearProjection(
-            focallength_px=float(row['f']),
-            image_width_px=int(row['width']),
-            image_height_px=int(row['height']),
-            center_x_px=int(row['width']) / 2 + float(row['dU']),
-            center_y_px=int(row['height']) / 2 + float(row['dV'])
+            focallength_px=float(row["f"]),
+            image_width_px=int(row["width"]),
+            image_height_px=int(row["height"]),
+            center_x_px=int(row["width"]) / 2 + float(row["dU"]),
+            center_y_px=int(row["height"]) / 2 + float(row["dV"]),
         )
         distortion = ct.BrownLensDistortion(
-            k1=float(row['k1']),
-            k2=float(row['k2']),
+            k1=float(row["k1"]),
+            k2=float(row["k2"]),
         )
 
         orientation = ct.SpatialOrientation(
-            elevation_m=float(row['recordingHeight']),
-            tilt_deg=float(row['pitch']),
-            roll_deg=float(row['roll']),
-            heading_deg=float(row['heading']),
+            elevation_m=float(row["recordingHeight"]),
+            tilt_deg=float(row["pitch"]),
+            roll_deg=float(row["roll"]),
+            heading_deg=float(row["heading"]),
             pos_x_m=row.geometry.x,
             pos_y_m=row.geometry.y,
         )
@@ -377,16 +426,18 @@ class CyclomediaDownloader:
         minx, miny, maxx, maxy = geometry.bounds
         bbox = (minx, miny, maxx, maxy)
         # Connect to AHN WCS
-        wcs = WebCoverageService('https://service.pdok.nl/rws/ahn/wcs/v1_0', version='1.0.0')
+        wcs = WebCoverageService(
+            "https://service.pdok.nl/rws/ahn/wcs/v1_0", version="1.0.0"
+        )
 
         # Request DSM coverage
         response = wcs.getCoverage(
-            identifier='dsm_05m',
+            identifier="dsm_05m",
             bbox=bbox,
-            format='image/tiff',
-            crs='EPSG:28992',
+            format="image/tiff",
+            crs="EPSG:28992",
             resx=0.5,
-            resy=0.5
+            resy=0.5,
         )
 
         # Read the response content first
@@ -406,20 +457,27 @@ class CyclomediaDownloader:
 
         # Define coords with top at back edge and bottom at front edge for each view direction
         all_corners = [
-            (minx, miny, low), (maxx, miny, low), (maxx, maxy, low), (minx, maxy, low),  # Bottom corners
-            (minx, miny, high), (maxx, miny, high), (maxx, maxy, high), (minx, maxy, high)  # Top corners
+            (minx, miny, low),
+            (maxx, miny, low),
+            (maxx, maxy, low),
+            (minx, maxy, low),  # Bottom corners
+            (minx, miny, high),
+            (maxx, miny, high),
+            (maxx, maxy, high),
+            (minx, maxy, high),  # Top corners
         ]
 
         pixels = camera.imageFromSpace(np.array(all_corners, dtype=float))
 
         # Get the bounding box that encompasses all visible corners and extend by 100 pixels if possible
         min_px_x = max(int(np.nanmin(pixels[:, 0])), 0)
-        max_px_x = min(int(np.nanmax(pixels[:, 0])), int(row['width']))
+        max_px_x = min(int(np.nanmax(pixels[:, 0])), int(row["width"]))
         min_px_y = max(int(np.nanmin(pixels[:, 1])), 0)
-        max_px_y = min(int(np.nanmax(pixels[:, 1])), int(row['height']))
+        max_px_y = min(int(np.nanmax(pixels[:, 1])), int(row["height"]))
 
         # load oblique image and crop
         from PIL import Image
+
         oblique_path = f"{self.oblique_tile_dir}/{imageid}.jpeg"
         if not os.path.exists(oblique_path):
             raise ValueError(f"Oblique image {imageid} not found, download it first.")
@@ -428,6 +486,7 @@ class CyclomediaDownloader:
 
         if plot:  # plot cropped image with geometry points overlaid
             import matplotlib.pyplot as plt
+
             fig, ax = plt.subplots(figsize=(10, 10))
             ax.imshow(cropped_image)
 
@@ -435,25 +494,42 @@ class CyclomediaDownloader:
             xx, yy = geometry.exterior.coords.xy
 
             # Plot bottom edges (at low elevation)
-            geom_pixels_low = camera.imageFromSpace(np.array(list(zip(xx, yy, [low] * len(xx))), dtype=float))
-            ax.plot(geom_pixels_low[:, 0] - min_px_x, geom_pixels_low[:, 1] - min_px_y, color='red', alpha=0.5,
-                    label='Bottom')
+            geom_pixels_low = camera.imageFromSpace(
+                np.array(list(zip(xx, yy, [low] * len(xx))), dtype=float)
+            )
+            ax.plot(
+                geom_pixels_low[:, 0] - min_px_x,
+                geom_pixels_low[:, 1] - min_px_y,
+                color="red",
+                alpha=0.5,
+                label="Bottom",
+            )
 
             # Plot top edges (at high elevation)
-            geom_pixels_high = camera.imageFromSpace(np.array(list(zip(xx, yy, [high] * len(xx))), dtype=float))
-            ax.plot(geom_pixels_high[:, 0] - min_px_x, geom_pixels_high[:, 1] - min_px_y, color='blue', alpha=0.5,
-                    label='Top')
+            geom_pixels_high = camera.imageFromSpace(
+                np.array(list(zip(xx, yy, [high] * len(xx))), dtype=float)
+            )
+            ax.plot(
+                geom_pixels_high[:, 0] - min_px_x,
+                geom_pixels_high[:, 1] - min_px_y,
+                color="blue",
+                alpha=0.5,
+                label="Top",
+            )
 
             # Plot vertical edges connecting bottom to top
             for i in range(len(xx) - 1):  # Exclude last point as it's same as first
-                vertical_edge = camera.imageFromSpace(np.array([
-                    [xx[i], yy[i], low],
-                    [xx[i], yy[i], high]
-                ], dtype=float))
-                ax.plot(vertical_edge[:, 0] - min_px_x, vertical_edge[:, 1] - min_px_y, color='green', alpha=0.3)
+                vertical_edge = camera.imageFromSpace(
+                    np.array([[xx[i], yy[i], low], [xx[i], yy[i], high]], dtype=float)
+                )
+                ax.plot(
+                    vertical_edge[:, 0] - min_px_x,
+                    vertical_edge[:, 1] - min_px_y,
+                    color="green",
+                    alpha=0.3,
+                )
 
             ax.legend()
             plt.show()
 
         return cropped_image
-
