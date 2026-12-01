@@ -4,3 +4,4 @@ data/*
 !data/.gitkeep
 .env
 .DS_Store
+__marimo__/
