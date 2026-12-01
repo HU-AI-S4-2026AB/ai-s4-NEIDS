@@ -3,3 +3,8 @@ geopandas
 shapely
 owslib
 rasterio
+dotenv
+cameratransform 
+OWSLib 
+rasterio 
+numpy

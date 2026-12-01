@@ -26,7 +26,7 @@ class CyclomediaDownloader:
         self,
         username: str,
         password: str,
-        obliquefolder: str = "../../data/oblique_images",
+        obliquefolder: str = "../data/oblique_images",
     ):
         """
         Initialize the Cyclomedia Downloader
@@ -384,22 +384,26 @@ class CyclomediaDownloader:
         Returns:
             np.ndarray: The pixel coordinates of the geometry in the image.
         """
+        print("crash test 0")
 
         import cameratransform as ct
         from owslib.wcs import WebCoverageService
         from rasterio.io import MemoryFile
         import numpy as np
 
+        print("passed imports!")
+
         # load metadata for imageid
         gdf = gpd.read_file(
             self.oblique_metadata, layer="recording", where=f"imageId='{imageid}'"
         )
+
         if gdf.empty:
             raise ValueError(
                 f"No metadata found for image ID {imageid}, download it first."
             )
-        row = gdf.iloc[0]
 
+        row = gdf.iloc[0]
         projection = ct.RectilinearProjection(
             focallength_px=float(row["f"]),
             image_width_px=int(row["width"]),
@@ -412,6 +416,8 @@ class CyclomediaDownloader:
             k2=float(row["k2"]),
         )
 
+        return
+        print("crash test 1")
         orientation = ct.SpatialOrientation(
             elevation_m=float(row["recordingHeight"]),
             tilt_deg=float(row["pitch"]),
@@ -421,8 +427,10 @@ class CyclomediaDownloader:
             pos_y_m=row.geometry.y,
         )
 
+        print("crash test 2")
         camera = ct.Camera(projection, orientation, distortion)
 
+        print("crash test 3")
         minx, miny, maxx, maxy = geometry.bounds
         bbox = (minx, miny, maxx, maxy)
         # Connect to AHN WCS
@@ -430,6 +438,7 @@ class CyclomediaDownloader:
             "https://service.pdok.nl/rws/ahn/wcs/v1_0", version="1.0.0"
         )
 
+        print("crash test 4")
         # Request DSM coverage
         response = wcs.getCoverage(
             identifier="dsm_05m",
@@ -443,6 +452,7 @@ class CyclomediaDownloader:
         # Read the response content first
         content = response.read()
 
+        print("crash test 5")
         # Read and analyze
         with MemoryFile(content) as memfile:
             with memfile.open() as dataset:
@@ -467,6 +477,7 @@ class CyclomediaDownloader:
             (minx, maxy, high),  # Top corners
         ]
 
+        print("crash test 6")
         pixels = camera.imageFromSpace(np.array(all_corners, dtype=float))
 
         # Get the bounding box that encompasses all visible corners and extend by 100 pixels if possible
@@ -484,6 +495,7 @@ class CyclomediaDownloader:
         oblique_image = Image.open(oblique_path)
         cropped_image = oblique_image.crop((min_px_x, min_px_y, max_px_x, max_px_y))
 
+        print("crash test 7")
         if plot:  # plot cropped image with geometry points overlaid
             import matplotlib.pyplot as plt
 
@@ -504,6 +516,7 @@ class CyclomediaDownloader:
                 alpha=0.5,
                 label="Bottom",
             )
+            print("crash test 8")
 
             # Plot top edges (at high elevation)
             geom_pixels_high = camera.imageFromSpace(
@@ -517,6 +530,7 @@ class CyclomediaDownloader:
                 label="Top",
             )
 
+            print("crash test 9")
             # Plot vertical edges connecting bottom to top
             for i in range(len(xx) - 1):  # Exclude last point as it's same as first
                 vertical_edge = camera.imageFromSpace(
@@ -532,4 +546,5 @@ class CyclomediaDownloader:
             ax.legend()
             plt.show()
 
+        print("crash test 10")
         return cropped_image
