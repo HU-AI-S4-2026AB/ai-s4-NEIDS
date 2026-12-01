@@ -3,4 +3,5 @@ __pycache__
 data/*
 !data/.gitkeep
 .env
-.DS_Store__marimo__/
+.DS_Store
+__marimo__/
