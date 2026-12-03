@@ -81,7 +81,7 @@ class CyclomediaDownloader:
 
         logger.info("CyclomediaDownloader initialized")
 
-    def check_oblique_tile(self, image_id: str) -> bool:
+    def check_oblique_tile(self, image_id: str, view_direction: str) -> bool:
         """
         Check if an oblique image exists and if metadata is available
 
@@ -94,7 +94,7 @@ class CyclomediaDownloader:
         # check if image exists in tile directory
         import os
 
-        tile_path = f"{self.oblique_tile_dir}/{image_id}.jpeg"
+        tile_path = f"{self.oblique_tile_dir}/{image_id}{view_direction}.jpeg"
         if not os.path.exists(tile_path):
             return False
 
@@ -117,7 +117,7 @@ class CyclomediaDownloader:
 
         return True
 
-    def download_oblique_tile(self, image_id: str) -> str | bool:
+    def download_oblique_tile(self, image_id: str, view_direction: str) -> str | bool:
         """
         Downloads an oblique image by its ID
 
@@ -185,7 +185,11 @@ class CyclomediaDownloader:
         full_image = full_image.crop((0, 0, 14192, 10640))
 
         # save image as jpeg but with maximum quality
-        full_image.save(f"{self.oblique_tile_dir}/{image_id}.jpeg", "JPEG", quality=100)
+        full_image.save(
+            f"{self.oblique_tile_dir}/{image_id}{view_direction}.jpeg",
+            "JPEG",
+            quality=100,
+        )
 
         # return file path
         return f"{self.oblique_tile_dir}/{image_id}.jpeg"
@@ -319,6 +323,8 @@ class CyclomediaDownloader:
         )
         footprint_gdf = gpd.GeoDataFrame(footprint_features, crs="EPSG:28992")
 
+        print(len(recording_gdf))
+
         # filter recordings
         recording_gdf = recording_gdf[
             (recording_gdf["year"] == recording_gdf["year"].max())
@@ -326,6 +332,7 @@ class CyclomediaDownloader:
             & (recording_gdf["pitch"].astype(float) > 40)
             & (recording_gdf["viewDirection"].isin(["N", "E", "S", "W"]))
         ]
+        print(len(recording_gdf))
 
         # filter footprints on contains geometry
         footprint_gdf = footprint_gdf[
@@ -336,6 +343,8 @@ class CyclomediaDownloader:
         recording_gdf = recording_gdf[
             recording_gdf["imageId"].isin(footprint_gdf["imageId"])
         ]
+
+        print(len(recording_gdf))
 
         # calculate 3d euclidian distance from recording point to geometry centroid
         recording_gdf["distance"] = recording_gdf.apply(
@@ -349,6 +358,8 @@ class CyclomediaDownloader:
         recording_gdf = recording_gdf.loc[
             recording_gdf.groupby("viewDirection")["distance"].idxmin()
         ]
+
+        print(len(recording_gdf))
         footprint_gdf = footprint_gdf[
             footprint_gdf["imageId"].isin(recording_gdf["imageId"])
         ]
@@ -532,4 +543,9 @@ class CyclomediaDownloader:
             ax.legend()
             plt.show()
 
+        cropped_image.save(
+            f"{self.oblique_cutout_dir}/{imageid}_{int((minx+maxx)/2)}x_{int((miny+maxy)/2)}y.jpeg",
+            "JPEG",
+            quality=100,
+        )
         return cropped_image
