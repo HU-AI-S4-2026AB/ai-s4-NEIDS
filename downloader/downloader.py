@@ -8,6 +8,11 @@ from requests.auth import HTTPBasicAuth
 import geopandas as gpd
 import pandas as pd
 
+import cameratransform as ct
+from owslib.wcs import WebCoverageService
+from rasterio.io import MemoryFile
+import numpy as np
+
 from PIL import Image
 
 Image.MAX_IMAGE_PIXELS = None
@@ -117,6 +122,25 @@ class CyclomediaDownloader:
 
         return True
 
+    def _get_height_range(self, geometry) -> tuple[float, float]:
+        """Returns (ground, roof) height in metres NAP from the AHN DSM within the geometry's bounds."""
+        wcs = WebCoverageService(
+            "https://service.pdok.nl/rws/ahn/wcs/v1_0", version="1.0.0"
+        )
+        response = wcs.getCoverage(
+            identifier="dsm_05m",
+            bbox=geometry.bounds,
+            format="image/tiff",
+            crs="EPSG:28992",
+            resx=0.5,
+            resy=0.5,
+        )
+        with MemoryFile(response.read()) as memfile, memfile.open() as dataset:
+            dsm = dataset.read(1).astype(float)
+            if dataset.nodata is not None:
+                dsm[dsm == dataset.nodata] = np.nan
+        return float(np.nanmin(dsm)), float(np.nanmax(dsm))
+
     def download_oblique_tile(self, image_id: str, view_direction: str) -> str | bool:
         """
         Downloads an oblique image by its ID
@@ -224,7 +248,7 @@ class CyclomediaDownloader:
             centroid = geometry
 
         # make bounding box around point of 1km
-        bbox = centroid.buffer(500).bounds  # 500m buffer to create a 1km box
+        bbox = centroid.buffer(200).bounds  # 500m buffer to create a 1km box
         minx, miny, maxx, maxy = bbox
 
         # Cyclomedia WFS endpoint
@@ -322,6 +346,8 @@ class CyclomediaDownloader:
             axis=1,
         )
         footprint_gdf = gpd.GeoDataFrame(footprint_features, crs="EPSG:28992")
+        print("241_791_305_084704_NL26" in recording_gdf["imageId"].values)
+        print("241_791_305_074924_NL26" in recording_gdf["imageId"].values)
 
         print(len(recording_gdf))
 
@@ -332,12 +358,153 @@ class CyclomediaDownloader:
             & (recording_gdf["pitch"].astype(float) > 40)
             & (recording_gdf["viewDirection"].isin(["N", "E", "S", "W"]))
         ]
+
+        print(len(recording_gdf))
+
+        def _build_camera(row) -> ct.Camera:
+            """Builds the cameratransform camera for one recording row."""
+            projection = ct.RectilinearProjection(
+                focallength_px=float(row["f"]),
+                image_width_px=int(row["width"]),
+                image_height_px=int(row["height"]),
+                center_x_px=int(row["width"]) / 2 + float(row["dU"]),
+                center_y_px=int(row["height"]) / 2 + float(row["dV"]),
+            )
+            distortion = ct.BrownLensDistortion(
+                k1=float(row["k1"]), k2=float(row["k2"])
+            )
+            orientation = ct.SpatialOrientation(
+                elevation_m=float(row["recordingHeight"]),
+                tilt_deg=float(row["pitch"]),
+                roll_deg=float(row["roll"]),
+                heading_deg=float(row["heading"]),
+                pos_x_m=row.geometry.x,
+                pos_y_m=row.geometry.y,
+            )
+            return ct.Camera(projection, orientation, distortion)
+
+        def _get_height_range(geometry) -> tuple[float, float]:
+            """Returns (ground, roof) height in metres NAP from the AHN DSM within the geometry's bounds."""
+            wcs = WebCoverageService(
+                "https://service.pdok.nl/rws/ahn/wcs/v1_0", version="1.0.0"
+            )
+            response = wcs.getCoverage(
+                identifier="dsm_05m",
+                bbox=geometry.bounds,
+                format="image/tiff",
+                crs="EPSG:28992",
+                resx=0.5,
+                resy=0.5,
+            )
+            with MemoryFile(response.read()) as memfile, memfile.open() as dataset:
+                dsm = dataset.read(1).astype(float)
+                if dataset.nodata is not None:
+                    dsm[dsm == dataset.nodata] = np.nan
+            return float(np.nanmin(dsm)), float(np.nanmax(dsm))
+
+        def _building_fully_visible(
+            row,
+            geometry,
+            low: float,
+            high: float,
+            margin_px: int = 50,
+        ) -> float:
+            """
+            Calculates the percentage of sampled building points outside
+            the image frame, including the specified margin.
+
+            Args:
+                row: Recording metadata.
+                geometry: Building footprint (Polygon or MultiPolygon).
+                low: Ground elevation in metres NAP.
+                high: Roof elevation in metres NAP.
+                margin_px: Required margin from image edges in pixels.
+                resolution: Horizontal sampling distance in metres.
+                vertical_resolution: Vertical sampling distance in metres.
+
+            Returns:
+                Percentage of sampled building points outside the image (0-100).
+            """
+            import numpy as np
+            from shapely.geometry import Point
+
+            # Generate horizontal sample points inside the building footprint
+            minx, miny, maxx, maxy = geometry.bounds
+
+            cuts = 10
+            x_resolution = (maxx - minx) / cuts
+            y_resolution = (maxy - miny) / cuts
+            vertical_resolution = (high - low) / cuts
+            x_coords = np.arange(minx, maxx + x_resolution, x_resolution)
+            y_coords = np.arange(miny, maxy + y_resolution, y_resolution)
+
+            xx, yy = np.meshgrid(x_coords, y_coords)
+
+            sample_points = [
+                (x, y)
+                for x, y in zip(xx.ravel(), yy.ravel())
+                if geometry.covers(Point(x, y))
+            ]
+
+            if not sample_points:
+                return 100.0
+
+            sample_points = np.asarray(sample_points)
+
+            # Generate vertical sample levels
+            z_levels = np.arange(
+                low,
+                high + vertical_resolution,
+                vertical_resolution,
+            )
+
+            z_levels = np.clip(z_levels, low, high)
+
+            # Generate 3D points throughout the building volume
+            xy_repeated = np.tile(sample_points, (len(z_levels), 1))
+            z_repeated = np.repeat(z_levels, len(sample_points))
+
+            points_3d = np.column_stack((xy_repeated, z_repeated))
+
+            # Project into image coordinates
+            pixels = _build_camera(row).imageFromSpace(points_3d)
+
+            w = int(row["width"])
+            h = int(row["height"])
+
+            # Identify invalid projections
+            invalid = ~np.isfinite(pixels).all(axis=1)
+
+            # Identify points outside image boundaries including margin
+            outside = (
+                (pixels[:, 0] < margin_px)
+                | (pixels[:, 0] >= w - margin_px)
+                | (pixels[:, 1] < margin_px)
+                | (pixels[:, 1] >= h - margin_px)
+            )
+
+            outside |= invalid
+
+            return float(outside.sum() / len(pixels) * 100)
+
+        heights = _get_height_range(geometry)
+        recording_gdf["outside_percentage"] = recording_gdf.apply(
+            lambda row: _building_fully_visible(
+                row,
+                geometry,
+                heights[0],
+                heights[1],
+                margin_px=50,
+            ),
+            axis=1,
+        )
+
         print(len(recording_gdf))
 
         # filter footprints on contains geometry
-        footprint_gdf = footprint_gdf[
-            footprint_gdf.geometry.apply(lambda x: x.contains(geometry))
-        ]
+        # footprint_gdf = footprint_gdf[
+        #     footprint_gdf.geometry.apply(lambda x: x.contains(geometry))
+        # ]
 
         # inner join recordings and footprints on imageId
         recording_gdf = recording_gdf[
@@ -355,8 +522,27 @@ class CyclomediaDownloader:
             ),
             axis=1,
         )
+        print("this many W", len(recording_gdf[recording_gdf["viewDirection"] == "W"]))
+        # print(
+        #     recording_gdf[recording_gdf["viewDirection"] == "W"]["outside_percentage"]
+        # )
+        for direction in ["N", "E", "S", "W"]:
+            print(
+                f"min max {direction} outside_percentage",
+                np.min(
+                    recording_gdf[recording_gdf["viewDirection"] == direction][
+                        "outside_percentage"
+                    ]
+                ),
+                np.max(
+                    recording_gdf[recording_gdf["viewDirection"] == direction][
+                        "outside_percentage"
+                    ]
+                ),
+            )
+
         recording_gdf = recording_gdf.loc[
-            recording_gdf.groupby("viewDirection")["distance"].idxmin()
+            recording_gdf.groupby("viewDirection")["outside_percentage"].idxmin()
         ]
 
         print(len(recording_gdf))
@@ -395,10 +581,10 @@ class CyclomediaDownloader:
         Returns:
             np.ndarray: The pixel coordinates of the geometry in the image.
         """
-        import cameratransform as ct
-        from owslib.wcs import WebCoverageService
-        from rasterio.io import MemoryFile
-        import numpy as np
+        # import cameratransform as ct
+        # from owslib.wcs import WebCoverageService
+        # from rasterio.io import MemoryFile
+        # import numpy as np
 
         # load metadata for imageid
         gdf = gpd.read_file(
