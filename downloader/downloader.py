@@ -86,7 +86,7 @@ class CyclomediaDownloader:
 
         logger.info("CyclomediaDownloader initialized")
 
-    def check_oblique_tile(self, image_id: str, view_direction: str) -> bool:
+    def check_oblique_tile(self, image_id: str) -> bool:
         """
         Check if an oblique image exists and if metadata is available
 
@@ -99,7 +99,7 @@ class CyclomediaDownloader:
         # check if image exists in tile directory
         import os
 
-        tile_path = f"{self.oblique_tile_dir}/{image_id}{view_direction}.jpeg"
+        tile_path = f"{self.oblique_tile_dir}/{image_id}.jpeg"
         if not os.path.exists(tile_path):
             return False
 
@@ -141,7 +141,7 @@ class CyclomediaDownloader:
                 dsm[dsm == dataset.nodata] = np.nan
         return float(np.nanmin(dsm)), float(np.nanmax(dsm))
 
-    def download_oblique_tile(self, image_id: str, view_direction: str) -> str | bool:
+    def download_oblique_tile(self, image_id: str) -> str | bool:
         """
         Downloads an oblique image by its ID
 
@@ -210,7 +210,7 @@ class CyclomediaDownloader:
 
         # save image as jpeg but with maximum quality
         full_image.save(
-            f"{self.oblique_tile_dir}/{image_id}{view_direction}.jpeg",
+            f"{self.oblique_tile_dir}/{image_id}.jpeg",
             "JPEG",
             quality=100,
         )
@@ -346,9 +346,6 @@ class CyclomediaDownloader:
             axis=1,
         )
         footprint_gdf = gpd.GeoDataFrame(footprint_features, crs="EPSG:28992")
-        print("241_791_305_084704_NL26" in recording_gdf["imageId"].values)
-        print("241_791_305_074924_NL26" in recording_gdf["imageId"].values)
-
         print(len(recording_gdf))
 
         # filter recordings
@@ -522,19 +519,11 @@ class CyclomediaDownloader:
             ),
             axis=1,
         )
-        print("this many W", len(recording_gdf[recording_gdf["viewDirection"] == "W"]))
-        # print(
-        #     recording_gdf[recording_gdf["viewDirection"] == "W"]["outside_percentage"]
-        # )
+
         for direction in ["N", "E", "S", "W"]:
             print(
-                f"min max {direction} outside_percentage",
+                f"min {direction} outside_percentage",
                 np.min(
-                    recording_gdf[recording_gdf["viewDirection"] == direction][
-                        "outside_percentage"
-                    ]
-                ),
-                np.max(
                     recording_gdf[recording_gdf["viewDirection"] == direction][
                         "outside_percentage"
                     ]
@@ -590,11 +579,11 @@ class CyclomediaDownloader:
         gdf = gpd.read_file(
             self.oblique_metadata, layer="recording", where=f"imageId='{imageid}'"
         )
+        print(gdf["viewDirection"])
         if gdf.empty:
             raise ValueError(
                 f"No metadata found for image ID {imageid}, download it first."
             )
-
         row = gdf.iloc[0]
         projection = ct.RectilinearProjection(
             focallength_px=float(row["f"]),
@@ -674,12 +663,7 @@ class CyclomediaDownloader:
         # load oblique image and crop
         from PIL import Image
 
-        oblique_path = None
-        for direction in ["", "N", "E", "S", "W"]:
-            oblique_path = f"{self.oblique_tile_dir}/{imageid}{direction}.jpeg"
-            if os.path.exists(oblique_path):
-                break
-
+        oblique_path = f"{self.oblique_tile_dir}/{imageid}.jpeg"
         if not os.path.exists(oblique_path):
             raise ValueError(f"Oblique image {imageid} not found, download it first.")
         oblique_image = Image.open(oblique_path)
