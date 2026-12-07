@@ -5,6 +5,5 @@ owslib
 rasterio
 dotenv
 cameratransform 
-OWSLib 
-rasterio 
 numpy
+marimo
