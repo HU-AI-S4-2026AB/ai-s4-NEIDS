@@ -1,6 +1,5 @@
 /labels.json
 __pycache__
 data/*
-!data/.gitkeep
 .env
 .vscode
