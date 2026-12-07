@@ -590,7 +590,6 @@ class CyclomediaDownloader:
         gdf = gpd.read_file(
             self.oblique_metadata, layer="recording", where=f"imageId='{imageid}'"
         )
-
         if gdf.empty:
             raise ValueError(
                 f"No metadata found for image ID {imageid}, download it first."
@@ -675,7 +674,12 @@ class CyclomediaDownloader:
         # load oblique image and crop
         from PIL import Image
 
-        oblique_path = f"{self.oblique_tile_dir}/{imageid}.jpeg"
+        oblique_path = None
+        for direction in ["", "N", "E", "S", "W"]:
+            oblique_path = f"{self.oblique_tile_dir}/{imageid}{direction}.jpeg"
+            if os.path.exists(oblique_path):
+                break
+
         if not os.path.exists(oblique_path):
             raise ValueError(f"Oblique image {imageid} not found, download it first.")
         oblique_image = Image.open(oblique_path)
