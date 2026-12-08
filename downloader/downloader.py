@@ -122,6 +122,13 @@ class CyclomediaDownloader:
 
         return True
 
+    def _transform_coords_format(self, geometry):
+        from pyproj import Transformer
+        from shapely.ops import transform
+
+        transformer = Transformer.from_crs("EPSG:4326", "EPSG:28992", always_xy=True)
+        return transform(transformer.transform, geometry)
+
     def _get_height_range(self, geometry) -> tuple[float, float]:
         """Returns (ground, roof) height in metres NAP from the AHN DSM within the geometry's bounds."""
         wcs = WebCoverageService(
@@ -346,7 +353,6 @@ class CyclomediaDownloader:
             axis=1,
         )
         footprint_gdf = gpd.GeoDataFrame(footprint_features, crs="EPSG:28992")
-        print(len(recording_gdf))
 
         # filter recordings
         recording_gdf = recording_gdf[
@@ -355,8 +361,6 @@ class CyclomediaDownloader:
             & (recording_gdf["pitch"].astype(float) > 40)
             & (recording_gdf["viewDirection"].isin(["N", "E", "S", "W"]))
         ]
-
-        print(len(recording_gdf))
 
         def _build_camera(row) -> ct.Camera:
             """Builds the cameratransform camera for one recording row."""
@@ -496,8 +500,6 @@ class CyclomediaDownloader:
             axis=1,
         )
 
-        print(len(recording_gdf))
-
         # filter footprints on contains geometry
         # footprint_gdf = footprint_gdf[
         #     footprint_gdf.geometry.apply(lambda x: x.contains(geometry))
@@ -507,8 +509,6 @@ class CyclomediaDownloader:
         recording_gdf = recording_gdf[
             recording_gdf["imageId"].isin(footprint_gdf["imageId"])
         ]
-
-        print(len(recording_gdf))
 
         # calculate 3d euclidian distance from recording point to geometry centroid
         recording_gdf["distance"] = recording_gdf.apply(
@@ -520,21 +520,17 @@ class CyclomediaDownloader:
             axis=1,
         )
 
-        for direction in ["N", "E", "S", "W"]:
-            print(
-                f"min {direction} outside_percentage",
-                np.min(
-                    recording_gdf[recording_gdf["viewDirection"] == direction][
-                        "outside_percentage"
-                    ]
-                ),
+        print(
+            "NESW outside_percentage:   "
+            + "   ".join(
+                f"{direction}: {round(np.min(recording_gdf.loc[recording_gdf['viewDirection'] == direction, 'outside_percentage']), 2)}"
+                for direction in ["N", "E", "S", "W"]
             )
-
+        )
         recording_gdf = recording_gdf.loc[
             recording_gdf.groupby("viewDirection")["outside_percentage"].idxmin()
         ]
 
-        print(len(recording_gdf))
         footprint_gdf = footprint_gdf[
             footprint_gdf["imageId"].isin(recording_gdf["imageId"])
         ]
