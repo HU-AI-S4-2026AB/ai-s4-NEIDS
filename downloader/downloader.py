@@ -122,6 +122,13 @@ class CyclomediaDownloader:
 
         return True
 
+    def _transform_coords_format(self, geometry):
+        from pyproj import Transformer
+        from shapely.ops import transform
+
+        transformer = Transformer.from_crs("EPSG:4326", "EPSG:28992", always_xy=True)
+        return transform(transformer.transform, geometry)
+
     def _get_height_range(self, geometry) -> tuple[float, float]:
         """Returns (ground, roof) height in metres NAP from the AHN DSM within the geometry's bounds."""
         wcs = WebCoverageService(
