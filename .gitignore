@@ -1,4 +1,8 @@
 /labels.json
 __pycache__
 data/*
+.env
+.vscode
 !data/.gitkeep
+.DS_Store
+__marimo__/

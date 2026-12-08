@@ -1,0 +1,9 @@
+cameratransform
+geopandas
+shapely
+owslib
+rasterio
+dotenv
+cameratransform 
+numpy
+marimo
