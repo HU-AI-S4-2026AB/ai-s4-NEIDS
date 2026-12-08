@@ -520,22 +520,13 @@ class CyclomediaDownloader:
             axis=1,
         )
 
-        print(f"NESW outside_percetage:   ", end="")
-        for direction in ["N", "E", "S", "W"]:
-            print(
-                f"{direction}:",
-                round(
-                    np.min(
-                        recording_gdf[recording_gdf["viewDirection"] == direction][
-                            "outside_percentage"
-                        ]
-                    ),
-                    2,
-                ),
-                end="   ",
+        print(
+            "NESW outside_percentage:   "
+            + "   ".join(
+                f"{direction}: {round(np.min(recording_gdf.loc[recording_gdf['viewDirection'] == direction, 'outside_percentage']), 2)}"
+                for direction in ["N", "E", "S", "W"]
             )
-        print("")
-
+        )
         recording_gdf = recording_gdf.loc[
             recording_gdf.groupby("viewDirection")["outside_percentage"].idxmin()
         ]
