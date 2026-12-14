@@ -162,25 +162,43 @@ class CyclomediaDownloader:
         import requests
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
+        # get zoom level
+        gdf = gpd.read_file(
+            self.oblique_metadata, layer="recording", where=f"imageId='{image_id}'"
+        )
+        zoom_level = int(gdf["zoomlevels"][0])
+        print("Zoom level:", zoom_level)
+        row = gdf.iloc[0]
+        x_range, y_range = int(np.ceil(int(row["width"]) / 512)), int(
+            np.ceil(int(row["height"]) / 512)
+        )
+        # if zoom_level == 6:
+        #     x_range, y_range = 28, 21
+        # elif zoom_level == 7:
+        #     x_range, y_range = 32, 24
+        # else:
+        #     ValueError("Zoom level must be 6 or 7")
+
         # Disable decompression bomb warning for large oblique images
 
         def download_tile(x, y):
             """Download a single tile"""
-            url = f"https://atlasapi.cyclomedia.com/image/oblique/tiles/Tiles/{image_id}/6/{x}/{y}"
+            url = f"https://atlasapi.cyclomedia.com/image/oblique/tiles/Tiles/{image_id}/{zoom_level}/{x}/{y}"
+
             try:
                 response = requests.get(url, auth=self.auth, timeout=60)
                 if response.status_code == 200:
                     return x, y, response.content
                 else:
                     logger.warning(f"Failed tile {x},{y}: {response.status_code}")
+
                     return None
             except Exception as e:
                 logger.error(f"Error downloading tile {x},{y}: {e}")
                 return None
 
         # Generate all tile coordinates
-        tile_coords = [(x, y) for x in range(28) for y in range(21)]
-
+        tile_coords = [(x, y) for x in range(x_range) for y in range(y_range)]
         tiles = []
         with ThreadPoolExecutor(max_workers=50) as executor:
             # Submit all tasks
@@ -193,7 +211,6 @@ class CyclomediaDownloader:
                 result = future.result()
                 if result is not None:
                     tiles.append(result)
-
         if not tiles:
             logger.error(f"No tiles downloaded for image {image_id}")
             return False
@@ -202,18 +219,19 @@ class CyclomediaDownloader:
         tiles.sort(key=lambda t: (t[1], t[0]))
         tiles = [tile[2] for tile in tiles]
 
-        full_image = Image.new("RGB", (28 * 512, 21 * 512))
+        full_image = Image.new("RGB", (x_range * 512, y_range * 512))
 
         # Paste each tile
+        print(x_range, y_range)
         for idx, tile_data in enumerate(tiles):
-            x = (idx % 28) * 512
-            y = (idx // 28) * 512
+            x = (idx % x_range) * 512
+            y = (idx // x_range) * 512
 
             tile_image = Image.open(io.BytesIO(tile_data))
             full_image.paste(tile_image, (x, y))
 
         # crop to 14192x10640 from top-left corner
-        full_image = full_image.crop((0, 0, 14192, 10640))
+        full_image = full_image.crop((0, 0, int(row["width"]), int(row["height"])))
 
         # save image as jpeg but with maximum quality
         full_image.save(
@@ -353,14 +371,19 @@ class CyclomediaDownloader:
             axis=1,
         )
         footprint_gdf = gpd.GeoDataFrame(footprint_features, crs="EPSG:28992")
-
+        print(f"Total recordings: {len(recording_gdf)}")
         # filter recordings
         recording_gdf = recording_gdf[
-            (recording_gdf["year"] == recording_gdf["year"].max())
-            & (recording_gdf["zoomlevels"] == "6")
-            & (recording_gdf["pitch"].astype(float) > 40)
+            (recording_gdf["pitch"].astype(float) > 40)
             & (recording_gdf["viewDirection"].isin(["N", "E", "S", "W"]))
+            & (recording_gdf["year"] >= recording_gdf["year"].max())
         ]
+        print(f"Total recordings: {len(recording_gdf)}")
+        print(recording_gdf[["year", "zoomlevels", "viewDirection"]].drop_duplicates())
+        # recording_gdf = recording_gdf[
+        #     (recording_gdf["zoomlevels"] == "6")
+        # ]
+        print(f"Total recordings: {len(recording_gdf)}")
 
         def _build_camera(row) -> ct.Camera:
             """Builds the cameratransform camera for one recording row."""
@@ -489,16 +512,17 @@ class CyclomediaDownloader:
             return float(outside.sum() / len(pixels) * 100)
 
         heights = _get_height_range(geometry)
-        recording_gdf["outside_percentage"] = recording_gdf.apply(
-            lambda row: _building_fully_visible(
+
+        recording_gdf["outside_percentage"] = [
+            _building_fully_visible(
                 row,
                 geometry,
                 heights[0],
                 heights[1],
                 margin_px=50,
-            ),
-            axis=1,
-        )
+            )
+            for _, row in recording_gdf.iterrows()
+        ]
 
         # filter footprints on contains geometry
         # footprint_gdf = footprint_gdf[
@@ -511,14 +535,14 @@ class CyclomediaDownloader:
         ]
 
         # calculate 3d euclidian distance from recording point to geometry centroid
-        recording_gdf["distance"] = recording_gdf.apply(
-            lambda row: (
+        recording_gdf["distance"] = [
+            (
                 row.geometry.distance(centroid)
                 if row.geometry is not None
                 else float("inf")
-            ),
-            axis=1,
-        )
+            )
+            for _, row in recording_gdf.iterrows()
+        ]
 
         print(
             "NESW outside_percentage:   "
@@ -527,9 +551,13 @@ class CyclomediaDownloader:
                 for direction in ["N", "E", "S", "W"]
             )
         )
+        recording_gdf = recording_gdf.sort_values(
+            ["outside_percentage", "zoomlevels"]
+        ).drop_duplicates(subset="viewDirection", keep="first")
         recording_gdf = recording_gdf.loc[
             recording_gdf.groupby("viewDirection")["outside_percentage"].idxmin()
         ]
+        print(f"Total recordings: {len(recording_gdf)}")
 
         footprint_gdf = footprint_gdf[
             footprint_gdf["imageId"].isin(recording_gdf["imageId"])
@@ -557,7 +585,7 @@ class CyclomediaDownloader:
 
         return recording_gdf, footprint_gdf
 
-    def crop_from_oblique(self, geometry, imageid, plot=False) -> Image.Image:
+    def crop_from_oblique(self, geometry, imageid, name, plot=False) -> Image.Image:
         """Crop a geometry from an oblique image.
 
         Args:
@@ -663,21 +691,50 @@ class CyclomediaDownloader:
         if not os.path.exists(oblique_path):
             raise ValueError(f"Oblique image {imageid} not found, download it first.")
         oblique_image = Image.open(oblique_path)
+        if min_px_x > max_px_x or min_px_y > max_px_y:
+            logger.warning(
+                f"Crop boundaries are not correct. min_px_x:{min_px_x} > max_px_x:{max_px_x} || min_px_y:{min_px_y} > max_px_y:{max_px_y}"
+            )
+            return
+
         cropped_image = oblique_image.crop((min_px_x, min_px_y, max_px_x, max_px_y))
 
         if plot:  # plot cropped image with geometry points overlaid
             import matplotlib.pyplot as plt
+            from shapely.geometry import Polygon, MultiPolygon
 
             fig, ax = plt.subplots(figsize=(10, 10))
             ax.imshow(cropped_image)
 
             # Get exterior coordinates
-            xx, yy = geometry.exterior.coords.xy
+            polygons = [geometry] if geometry.geom_type == "Polygon" else geometry.geoms
 
-            # Plot bottom edges (at low elevation)
-            geom_pixels_low = camera.imageFromSpace(
-                np.array(list(zip(xx, yy, [low] * len(xx))), dtype=float)
+            coords = np.concatenate(
+                [np.asarray(polygon.exterior.coords) for polygon in polygons]
             )
+
+            geom_pixels_low = camera.imageFromSpace(
+                np.column_stack((coords[:, 0], coords[:, 1], np.full(len(coords), low)))
+            )
+
+            # # Get exterior coordinates
+            # if type(geometry) == Polygon:
+            #     xx, yy = geometry.exterior.coords.xy
+            # elif type(geometry) == MultiPolygon:
+            #     xx, yy = [], []
+            #     for polygon in geometry.geoms:
+            #         pxx, pyy = polygon.exterior.coords.xy
+            #         xx.append(pxx)
+            #         yy.append(pyy)
+            # else:
+            #     TypeError(
+            #         f"Geometry must be of type Polygon or MultiPolygon, not {type(geometry)}"
+            #     )
+
+            # # Plot bottom edges (at low elevation)
+            # geom_pixels_low = camera.imageFromSpace(
+            #     np.array(list(zip(xx, yy, [low] * len(xx))), dtype=float)
+            # )
             ax.plot(
                 geom_pixels_low[:, 0] - min_px_x,
                 geom_pixels_low[:, 1] - min_px_y,
@@ -688,8 +745,11 @@ class CyclomediaDownloader:
 
             # Plot top edges (at high elevation)
             geom_pixels_high = camera.imageFromSpace(
-                np.array(list(zip(xx, yy, [high] * len(xx))), dtype=float)
+                np.column_stack(
+                    (coords[:, 0], coords[:, 1], np.full(len(coords), high))
+                )
             )
+
             ax.plot(
                 geom_pixels_high[:, 0] - min_px_x,
                 geom_pixels_high[:, 1] - min_px_y,
@@ -699,10 +759,17 @@ class CyclomediaDownloader:
             )
 
             # Plot vertical edges connecting bottom to top
-            for i in range(len(xx) - 1):  # Exclude last point as it's same as first
+            for i in range(len(coords) - 1):
                 vertical_edge = camera.imageFromSpace(
-                    np.array([[xx[i], yy[i], low], [xx[i], yy[i], high]], dtype=float)
+                    np.array(
+                        [
+                            [coords[i, 0], coords[i, 1], low],
+                            [coords[i, 0], coords[i, 1], high],
+                        ],
+                        dtype=float,
+                    )
                 )
+
                 ax.plot(
                     vertical_edge[:, 0] - min_px_x,
                     vertical_edge[:, 1] - min_px_y,
@@ -710,11 +777,35 @@ class CyclomediaDownloader:
                     alpha=0.3,
                 )
 
+            # # Plot top edges (at high elevation)
+            # geom_pixels_high = camera.imageFromSpace(
+            #     np.array(list(zip(coo, yy, [high] * len(xx))), dtype=float)
+            # )
+            # ax.plot(
+            #     geom_pixels_high[:, 0] - min_px_x,
+            #     geom_pixels_high[:, 1] - min_px_y,
+            #     color="blue",
+            #     alpha=0.5,
+            #     label="Top",
+            # )
+
+            # # Plot vertical edges connecting bottom to top
+            # for i in range(len(xx) - 1):  # Exclude last point as it's same as first
+            #     vertical_edge = camera.imageFromSpace(
+            #         np.array([[xx[i], yy[i], low], [xx[i], yy[i], high]], dtype=float)
+            #     )
+            #     ax.plot(
+            #         vertical_edge[:, 0] - min_px_x,
+            #         vertical_edge[:, 1] - min_px_y,
+            #         color="green",
+            #         alpha=0.3,
+            #     )
+
             ax.legend()
             plt.show()
 
         cropped_image.save(
-            f"{self.oblique_cutout_dir}/{imageid}_{int((minx+maxx)/2)}x_{int((miny+maxy)/2)}y.jpeg",
+            f"{self.oblique_cutout_dir}/{name}_{row["viewDirection"]}.jpeg",
             "JPEG",
             quality=100,
         )
