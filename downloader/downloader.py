@@ -44,6 +44,9 @@ class CyclomediaDownloader:
 
         self.username = username
         self.password = password
+        self.search_radius = 800  # metres around the building for the fallback query
+        self.max_features = 5000  # maximum number of recordings per WFS query
+        self.last_candidates = None  # all scored recordings of the last get_oblique_recordings call
         self.auth = HTTPBasicAuth(username, password)
 
         # check if obliquefolder exists, if not create it
@@ -102,6 +105,9 @@ class CyclomediaDownloader:
         tile_path = f"{self.oblique_tile_dir}/{image_id}.jpeg"
         if not os.path.exists(tile_path):
             return False
+        # een eerdere download miste tiles: opnieuw proberen
+        if os.path.exists(f"{self.oblique_tile_dir}/{image_id}_missing.json"):
+            return False
 
         # check if image metadata exists in metadata file
         if not os.path.exists(self.oblique_metadata):
@@ -129,6 +135,46 @@ class CyclomediaDownloader:
         transformer = Transformer.from_crs("EPSG:4326", "EPSG:28992", always_xy=True)
         return transform(transformer.transform, geometry)
 
+    @staticmethod
+    def _camera_from_row(row) -> ct.Camera:
+        """Builds the cameratransform camera for one ObliqueImage metadata row.
+
+        Cyclomedia's ``roll`` is not a rotation around the optical axis (which is
+        what ``roll_deg`` in cameratransform means). Checked against the footprint
+        corners Cyclomedia returns per recording: their roll shifts the image
+        horizontally by ``f * tan(roll)``. ``dV`` is measured with the image
+        y-axis pointing up, so it is subtracted. With this model the footprint
+        corners land within a few pixels of the image corners (2020-2026).
+
+        Args:
+            row: Metadata row with f, width, height, dU, dV, k1, k2,
+                recordingHeight, pitch, roll, heading and a point geometry.
+
+        Returns:
+            The camera that maps RD New + NAP coordinates to image pixels.
+        """
+        width = int(row["width"])
+        height = int(row["height"])
+        f = float(row["f"])
+        roll = np.radians(float(row["roll"]))
+        projection = ct.RectilinearProjection(
+            focallength_px=f,
+            image_width_px=width,
+            image_height_px=height,
+            center_x_px=width / 2 + float(row["dU"]) + f * np.tan(roll),
+            center_y_px=height / 2 - float(row["dV"]),
+        )
+        distortion = ct.BrownLensDistortion(k1=float(row["k1"]), k2=float(row["k2"]))
+        orientation = ct.SpatialOrientation(
+            elevation_m=float(row["recordingHeight"]),
+            tilt_deg=float(row["pitch"]),
+            roll_deg=0.0,
+            heading_deg=float(row["heading"]),
+            pos_x_m=row.geometry.x,
+            pos_y_m=row.geometry.y,
+        )
+        return ct.Camera(projection, orientation, distortion)
+
     def _get_height_range(self, geometry) -> tuple[float, float]:
         """Returns (ground, roof) height in metres NAP from the AHN DSM within the geometry's bounds."""
         wcs = WebCoverageService(
@@ -148,100 +194,111 @@ class CyclomediaDownloader:
                 dsm[dsm == dataset.nodata] = np.nan
         return float(np.nanmin(dsm)), float(np.nanmax(dsm))
 
-    def download_oblique_tile(self, image_id: str) -> str | bool:
+    def download_oblique_tile(
+        self, image_id: str, max_attempts: int = 4, max_workers: int = 16
+    ) -> str | bool:
         """
-        Downloads an oblique image by its ID
+        Downloads an oblique image by its ID.
+
+        Every tile is pasted at its own (x, y) position, so a failed tile can never shift
+        the other tiles. Failed tiles are retried; tiles that still fail stay black and are
+        listed in {image_id}_missing.json, so a next call only retries those tiles.
 
         Args:
             image_id: ID of the oblique image to download
+            max_attempts: Number of attempts per tile
+            max_workers: Number of parallel downloads
         Returns:
-            Path of downloaded image or False if failed
+            Path of downloaded image or False if no tile could be downloaded
         """
-
         import io
+        import json
+        import time
         import requests
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        # get zoom level
         gdf = gpd.read_file(
             self.oblique_metadata, layer="recording", where=f"imageId='{image_id}'"
         )
-        zoom_level = int(gdf["zoomlevels"][0])
-        print("Zoom level:", zoom_level)
+        if gdf.empty:
+            logger.error(f"No metadata for image {image_id}, run get_oblique_recordings first")
+            return False
         row = gdf.iloc[0]
-        x_range, y_range = int(np.ceil(int(row["width"]) / 512)), int(
-            np.ceil(int(row["height"]) / 512)
-        )
-        # if zoom_level == 6:
-        #     x_range, y_range = 28, 21
-        # elif zoom_level == 7:
-        #     x_range, y_range = 32, 24
-        # else:
-        #     ValueError("Zoom level must be 6 or 7")
+        zoom_level = int(row["zoomlevels"])
+        width, height = int(row["width"]), int(row["height"])
+        x_range = int(np.ceil(width / 512))
+        y_range = int(np.ceil(height / 512))
 
-        # Disable decompression bomb warning for large oblique images
+        image_path = f"{self.oblique_tile_dir}/{image_id}.jpeg"
+        missing_path = f"{self.oblique_tile_dir}/{image_id}_missing.json"
+
+        # Only retry missing tiles of an earlier, incomplete download
+        full_image = Image.new("RGB", (x_range * 512, y_range * 512))  # black = empty
+        if os.path.exists(image_path) and os.path.exists(missing_path):
+            with open(missing_path) as f:
+                tile_coords = [tuple(t) for t in json.load(f)]
+            full_image.paste(Image.open(image_path).convert("RGB"), (0, 0))
+            logger.info(f"Retrying {len(tile_coords)} missing tiles for {image_id}")
+        else:
+            tile_coords = [(x, y) for x in range(x_range) for y in range(y_range)]
 
         def download_tile(x, y):
-            """Download a single tile"""
+            """Download a single tile, retrying with a growing pause."""
             url = f"https://atlasapi.cyclomedia.com/image/oblique/tiles/Tiles/{image_id}/{zoom_level}/{x}/{y}"
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    response = requests.get(url, auth=self.auth, timeout=60)
+                    if response.status_code == 200:
+                        return x, y, response.content
+                    logger.warning(
+                        f"Tile {x},{y} of {image_id}: status {response.status_code} "
+                        f"(attempt {attempt}/{max_attempts})"
+                    )
+                    if response.status_code in (401, 403):
+                        break  # no access: retrying will not help
+                except Exception as e:
+                    logger.warning(
+                        f"Tile {x},{y} of {image_id}: {e} (attempt {attempt}/{max_attempts})"
+                    )
+                if attempt < max_attempts:
+                    time.sleep(2 ** (attempt - 1))  # 1, 2, 4 seconds
+            return x, y, None
 
-            try:
-                response = requests.get(url, auth=self.auth, timeout=60)
-                if response.status_code == 200:
-                    return x, y, response.content
-                else:
-                    logger.warning(f"Failed tile {x},{y}: {response.status_code}")
+        failed = []
+        n_ok = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(download_tile, x, y) for x, y in tile_coords]
+            for future in as_completed(futures):
+                x, y, content = future.result()
+                if content is None:
+                    failed.append((x, y))
+                    continue
+                try:
+                    tile_image = Image.open(io.BytesIO(content)).convert("RGB")
+                except Exception as e:
+                    logger.warning(f"Tile {x},{y} of {image_id} is not a valid image: {e}")
+                    failed.append((x, y))
+                    continue
+                full_image.paste(tile_image, (x * 512, y * 512))  # fixed position per tile
+                n_ok += 1
 
-                    return None
-            except Exception as e:
-                logger.error(f"Error downloading tile {x},{y}: {e}")
-                return None
-
-        # Generate all tile coordinates
-        tile_coords = [(x, y) for x in range(x_range) for y in range(y_range)]
-        tiles = []
-        with ThreadPoolExecutor(max_workers=50) as executor:
-            # Submit all tasks
-            future_to_coords = {
-                executor.submit(download_tile, x, y): (x, y) for x, y in tile_coords
-            }
-
-            # Collect results as they complete
-            for future in as_completed(future_to_coords):
-                result = future.result()
-                if result is not None:
-                    tiles.append(result)
-        if not tiles:
+        if n_ok == 0 and not os.path.exists(image_path):
             logger.error(f"No tiles downloaded for image {image_id}")
             return False
 
-        # Sort tiles by y, then x
-        tiles.sort(key=lambda t: (t[1], t[0]))
-        tiles = [tile[2] for tile in tiles]
+        full_image = full_image.crop((0, 0, width, height))
+        full_image.save(image_path, "JPEG", quality=100)
 
-        full_image = Image.new("RGB", (x_range * 512, y_range * 512))
+        if failed:
+            with open(missing_path, "w") as f:
+                json.dump(sorted(failed), f)
+            logger.warning(
+                f"{len(failed)} tile(s) of {image_id} still missing (left black): {sorted(failed)}"
+            )
+        elif os.path.exists(missing_path):
+            os.remove(missing_path)
 
-        # Paste each tile
-        print(x_range, y_range)
-        for idx, tile_data in enumerate(tiles):
-            x = (idx % x_range) * 512
-            y = (idx // x_range) * 512
-
-            tile_image = Image.open(io.BytesIO(tile_data))
-            full_image.paste(tile_image, (x, y))
-
-        # crop to 14192x10640 from top-left corner
-        full_image = full_image.crop((0, 0, int(row["width"]), int(row["height"])))
-
-        # save image as jpeg but with maximum quality
-        full_image.save(
-            f"{self.oblique_tile_dir}/{image_id}.jpeg",
-            "JPEG",
-            quality=100,
-        )
-
-        # return file path
-        return f"{self.oblique_tile_dir}/{image_id}.jpeg"
+        return image_path
 
     def get_oblique_recordings(
         self, geometry
@@ -272,27 +329,8 @@ class CyclomediaDownloader:
         else:
             centroid = geometry
 
-        # make bounding box around point of 1km
-        bbox = centroid.buffer(200).bounds  # 500m buffer to create a 1km box
-        minx, miny, maxx, maxy = bbox
-
         # Cyclomedia WFS endpoint
         wfs = "https://atlasapi.cyclomedia.com/api/recording/wfs"
-
-        params = {
-            "service": "WFS",
-            "version": "1.1.0",
-            "request": "GetFeature",
-            "typename": "atlas:ObliqueImage",
-            "srsname": "EPSG:28992",
-            "filter": f"<Filter><And><BBOX><gml:Envelope srsName='EPSG:28992'><gml:lowerCorner>{minx} {miny}</gml:lowerCorner><gml:upperCorner>{maxx} {maxy}</gml:upperCorner></gml:Envelope></BBOX><PropertyIsNull><PropertyName>expiredAt</PropertyName></PropertyIsNull></And></Filter>",
-        }
-
-        response = requests.get(wfs, auth=self.auth, params=params, timeout=45)
-        response.raise_for_status()
-
-        # Parse XML
-        root = ET.fromstring(response.content)
 
         # Define namespaces
         ns = {
@@ -300,11 +338,58 @@ class CyclomediaDownloader:
             "atlas": "http://www.cyclomedia.com/atlas",
         }
 
+        def _query(bbox_xml: str) -> list:
+            """Runs one WFS query and returns the ObliqueImage features (empty list on a WFS error)."""
+            params = {
+                "service": "WFS",
+                "version": "1.1.0",
+                "request": "GetFeature",
+                "typename": "atlas:ObliqueImage",
+                "srsname": "EPSG:28992",
+                "maxFeatures": str(self.max_features),
+                "filter": f"<Filter><And>{bbox_xml}<PropertyIsNull><PropertyName>expiredAt</PropertyName></PropertyIsNull></And></Filter>",
+            }
+            response = requests.get(wfs, auth=self.auth, params=params, timeout=90)
+            response.raise_for_status()
+            root = ET.fromstring(response.content)
+            if "ExceptionReport" in root.tag:
+                logger.warning(f"WFS error: {ET.tostring(root, encoding='unicode')[:300]}")
+                return []
+            found = root.findall(".//atlas:ObliqueImage", ns)
+            if len(found) >= self.max_features:
+                logger.warning(
+                    f"WFS returned {len(found)} features (the maximum): some recordings may be missing"
+                )
+            return found
+
+        def _envelope(minx, miny, maxx, maxy) -> str:
+            return (
+                f"<gml:Envelope srsName='EPSG:28992'><gml:lowerCorner>{minx} {miny}</gml:lowerCorner>"
+                f"<gml:upperCorner>{maxx} {maxy}</gml:upperCorner></gml:Envelope>"
+            )
+
+        # 1. All images whose ground footprint overlaps the building itself
+        features = _query(
+            f"<BBOX><PropertyName>footprint</PropertyName>{_envelope(*geometry.buffer(5).bounds)}</BBOX>"
+        )
+        print(f"Footprint query: {len(features)} recordings")
+
+        # 2. Fallback: a large box, so that any image that could show the building is found,
+        #    whether the server filters on camera position or on footprint centre
+        if not features:
+            features = _query(f"<BBOX>{_envelope(*centroid.buffer(self.search_radius).bounds)}</BBOX>")
+            print(f"Fallback query ({self.search_radius} m): {len(features)} recordings")
+
+        if not features:
+            logger.warning("No recordings found for this geometry")
+            empty = gpd.GeoDataFrame({"imageId": []}, geometry=gpd.GeoSeries([], crs="EPSG:28992"), crs="EPSG:28992")
+            return empty, empty.copy()
+
         # Extract features
         recording_features = []
         footprint_features = []
 
-        for feature in root.findall(".//atlas:ObliqueImage", ns):
+        for feature in features:
             # Recording location (camera position) - 2D point
             rec_pos = feature.find(".//atlas:recordingLocation/gml:Point/gml:pos", ns)
             if rec_pos is not None:
@@ -373,13 +458,13 @@ class CyclomediaDownloader:
         footprint_gdf = gpd.GeoDataFrame(footprint_features, crs="EPSG:28992")
         print(f"Total recordings: {len(recording_gdf)}")
         # filter recordings
+        # all years are kept: the selection below prefers the most recent year
         recording_gdf = recording_gdf[
             (recording_gdf["pitch"].astype(float) > 40)
             & (recording_gdf["viewDirection"].isin(["N", "E", "S", "W"]))
-            & (recording_gdf["year"] >= recording_gdf["year"].max())
-        ]
+        ].copy()
         print(f"Total recordings: {len(recording_gdf)}")
-        print(recording_gdf[["year", "zoomlevels", "viewDirection"]].drop_duplicates())
+        # print(recording_gdf[["year", "zoomlevels", "viewDirection"]].drop_duplicates())
         # recording_gdf = recording_gdf[
         #     (recording_gdf["zoomlevels"] == "6")
         # ]
@@ -387,25 +472,7 @@ class CyclomediaDownloader:
 
         def _build_camera(row) -> ct.Camera:
             """Builds the cameratransform camera for one recording row."""
-            projection = ct.RectilinearProjection(
-                focallength_px=float(row["f"]),
-                image_width_px=int(row["width"]),
-                image_height_px=int(row["height"]),
-                center_x_px=int(row["width"]) / 2 + float(row["dU"]),
-                center_y_px=int(row["height"]) / 2 + float(row["dV"]),
-            )
-            distortion = ct.BrownLensDistortion(
-                k1=float(row["k1"]), k2=float(row["k2"])
-            )
-            orientation = ct.SpatialOrientation(
-                elevation_m=float(row["recordingHeight"]),
-                tilt_deg=float(row["pitch"]),
-                roll_deg=float(row["roll"]),
-                heading_deg=float(row["heading"]),
-                pos_x_m=row.geometry.x,
-                pos_y_m=row.geometry.y,
-            )
-            return ct.Camera(projection, orientation, distortion)
+            return self._camera_from_row(row)
 
         def _get_height_range(geometry) -> tuple[float, float]:
             """Returns (ground, roof) height in metres NAP from the AHN DSM within the geometry's bounds."""
@@ -452,15 +519,15 @@ class CyclomediaDownloader:
             import numpy as np
             from shapely.geometry import Point
 
+            if not (np.isfinite(low) and np.isfinite(high)):
+                return 100.0  # no height information: treat as not visible
+
             # Generate horizontal sample points inside the building footprint
             minx, miny, maxx, maxy = geometry.bounds
 
             cuts = 10
-            x_resolution = (maxx - minx) / cuts
-            y_resolution = (maxy - miny) / cuts
-            vertical_resolution = (high - low) / cuts
-            x_coords = np.arange(minx, maxx + x_resolution, x_resolution)
-            y_coords = np.arange(miny, maxy + y_resolution, y_resolution)
+            x_coords = np.linspace(minx, maxx, cuts + 1)
+            y_coords = np.linspace(miny, maxy, cuts + 1)
 
             xx, yy = np.meshgrid(x_coords, y_coords)
 
@@ -476,13 +543,7 @@ class CyclomediaDownloader:
             sample_points = np.asarray(sample_points)
 
             # Generate vertical sample levels
-            z_levels = np.arange(
-                low,
-                high + vertical_resolution,
-                vertical_resolution,
-            )
-
-            z_levels = np.clip(z_levels, low, high)
+            z_levels = np.linspace(low, high, cuts + 1)
 
             # Generate 3D points throughout the building volume
             xy_repeated = np.tile(sample_points, (len(z_levels), 1))
@@ -544,19 +605,35 @@ class CyclomediaDownloader:
             for _, row in recording_gdf.iterrows()
         ]
 
-        print(
-            "NESW outside_percentage:   "
-            + "   ".join(
-                f"{direction}: {round(np.min(recording_gdf.loc[recording_gdf['viewDirection'] == direction, 'outside_percentage']), 2)}"
-                for direction in ["N", "E", "S", "W"]
-            )
-        )
+        # Selection per view direction:
+        #   1. lowest outside_percentage (0 = whole building in view)
+        #   2. most recent year
+        #   3. zoom level 6 (works best and keeps the data consistent)
+        #   4. closest camera
+        recording_gdf = recording_gdf.copy()
+        recording_gdf["_year"] = pd.to_numeric(recording_gdf["year"], errors="coerce").fillna(0)
+        recording_gdf["_zoom"] = pd.to_numeric(recording_gdf["zoomlevels"], errors="coerce")
+        recording_gdf["_not_zoom6"] = (recording_gdf["_zoom"] != 6).astype(int)
         recording_gdf = recording_gdf.sort_values(
-            ["outside_percentage", "zoomlevels"]
-        ).drop_duplicates(subset="viewDirection", keep="first")
-        recording_gdf = recording_gdf.loc[
-            recording_gdf.groupby("viewDirection")["outside_percentage"].idxmin()
-        ]
+            ["outside_percentage", "_year", "_not_zoom6", "distance"],
+            ascending=[True, False, True, True],
+        )
+        for direction in ["N", "E", "S", "W"]:
+            options = recording_gdf[recording_gdf["viewDirection"] == direction]
+            if options.empty:
+                print(f"{direction}: no recordings")
+            else:
+                best = options.iloc[0]
+                print(
+                    f"{direction}: outside {round(best['outside_percentage'], 2)}% "
+                    f"(year {int(best['_year'])}, zoom {best['zoomlevels']}, {len(options)} options)"
+                )
+        self.last_candidates = recording_gdf.drop(columns=["_year", "_zoom", "_not_zoom6"]).copy()
+        
+        # print(self.last_candidates)
+        recording_gdf = recording_gdf.drop_duplicates(
+            subset="viewDirection", keep="first"
+        ).drop(columns=["_year", "_zoom", "_not_zoom6"])
         print(f"Total recordings: {len(recording_gdf)}")
 
         footprint_gdf = footprint_gdf[
@@ -609,28 +686,7 @@ class CyclomediaDownloader:
                 f"No metadata found for image ID {imageid}, download it first."
             )
         row = gdf.iloc[0]
-        projection = ct.RectilinearProjection(
-            focallength_px=float(row["f"]),
-            image_width_px=int(row["width"]),
-            image_height_px=int(row["height"]),
-            center_x_px=int(row["width"]) / 2 + float(row["dU"]),
-            center_y_px=int(row["height"]) / 2 + float(row["dV"]),
-        )
-        distortion = ct.BrownLensDistortion(
-            k1=float(row["k1"]),
-            k2=float(row["k2"]),
-        )
-
-        orientation = ct.SpatialOrientation(
-            elevation_m=float(row["recordingHeight"]),
-            tilt_deg=float(row["pitch"]),
-            roll_deg=float(row["roll"]),
-            heading_deg=float(row["heading"]),
-            pos_x_m=row.geometry.x,
-            pos_y_m=row.geometry.y,
-        )
-
-        camera = ct.Camera(projection, orientation, distortion)
+        camera = self._camera_from_row(row)
 
         minx, miny, maxx, maxy = geometry.bounds
         bbox = (minx, miny, maxx, maxy)
@@ -805,7 +861,7 @@ class CyclomediaDownloader:
             plt.show()
 
         cropped_image.save(
-            f"{self.oblique_cutout_dir}/{name}_{row["viewDirection"]}.jpeg",
+            f"{self.oblique_cutout_dir}/{name}_{row['viewDirection']}.jpeg",
             "JPEG",
             quality=100,
         )
