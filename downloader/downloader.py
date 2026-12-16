@@ -12,6 +12,7 @@ import cameratransform as ct
 from owslib.wcs import WebCoverageService
 from rasterio.io import MemoryFile
 import numpy as np
+import time
 
 from PIL import Image
 
@@ -46,7 +47,9 @@ class CyclomediaDownloader:
         self.password = password
         self.search_radius = 800  # metres around the building for the fallback query
         self.max_features = 5000  # maximum number of recordings per WFS query
-        self.last_candidates = None  # all scored recordings of the last get_oblique_recordings call
+        self.last_candidates = (
+            None  # all scored recordings of the last get_oblique_recordings call
+        )
         self.auth = HTTPBasicAuth(username, password)
 
         # check if obliquefolder exists, if not create it
@@ -221,7 +224,9 @@ class CyclomediaDownloader:
             self.oblique_metadata, layer="recording", where=f"imageId='{image_id}'"
         )
         if gdf.empty:
-            logger.error(f"No metadata for image {image_id}, run get_oblique_recordings first")
+            logger.error(
+                f"No metadata for image {image_id}, run get_oblique_recordings first"
+            )
             return False
         row = gdf.iloc[0]
         zoom_level = int(row["zoomlevels"])
@@ -276,10 +281,14 @@ class CyclomediaDownloader:
                 try:
                     tile_image = Image.open(io.BytesIO(content)).convert("RGB")
                 except Exception as e:
-                    logger.warning(f"Tile {x},{y} of {image_id} is not a valid image: {e}")
+                    logger.warning(
+                        f"Tile {x},{y} of {image_id} is not a valid image: {e}"
+                    )
                     failed.append((x, y))
                     continue
-                full_image.paste(tile_image, (x * 512, y * 512))  # fixed position per tile
+                full_image.paste(
+                    tile_image, (x * 512, y * 512)
+                )  # fixed position per tile
                 n_ok += 1
 
         if n_ok == 0 and not os.path.exists(image_path):
@@ -353,7 +362,9 @@ class CyclomediaDownloader:
             response.raise_for_status()
             root = ET.fromstring(response.content)
             if "ExceptionReport" in root.tag:
-                logger.warning(f"WFS error: {ET.tostring(root, encoding='unicode')[:300]}")
+                logger.warning(
+                    f"WFS error: {ET.tostring(root, encoding='unicode')[:300]}"
+                )
                 return []
             found = root.findall(".//atlas:ObliqueImage", ns)
             if len(found) >= self.max_features:
@@ -377,12 +388,20 @@ class CyclomediaDownloader:
         # 2. Fallback: a large box, so that any image that could show the building is found,
         #    whether the server filters on camera position or on footprint centre
         if not features:
-            features = _query(f"<BBOX>{_envelope(*centroid.buffer(self.search_radius).bounds)}</BBOX>")
-            print(f"Fallback query ({self.search_radius} m): {len(features)} recordings")
+            features = _query(
+                f"<BBOX>{_envelope(*centroid.buffer(self.search_radius).bounds)}</BBOX>"
+            )
+            print(
+                f"Fallback query ({self.search_radius} m): {len(features)} recordings"
+            )
 
         if not features:
             logger.warning("No recordings found for this geometry")
-            empty = gpd.GeoDataFrame({"imageId": []}, geometry=gpd.GeoSeries([], crs="EPSG:28992"), crs="EPSG:28992")
+            empty = gpd.GeoDataFrame(
+                {"imageId": []},
+                geometry=gpd.GeoSeries([], crs="EPSG:28992"),
+                crs="EPSG:28992",
+            )
             return empty, empty.copy()
 
         # Extract features
@@ -611,8 +630,12 @@ class CyclomediaDownloader:
         #   3. zoom level 6 (works best and keeps the data consistent)
         #   4. closest camera
         recording_gdf = recording_gdf.copy()
-        recording_gdf["_year"] = pd.to_numeric(recording_gdf["year"], errors="coerce").fillna(0)
-        recording_gdf["_zoom"] = pd.to_numeric(recording_gdf["zoomlevels"], errors="coerce")
+        recording_gdf["_year"] = pd.to_numeric(
+            recording_gdf["year"], errors="coerce"
+        ).fillna(0)
+        recording_gdf["_zoom"] = pd.to_numeric(
+            recording_gdf["zoomlevels"], errors="coerce"
+        )
         recording_gdf["_not_zoom6"] = (recording_gdf["_zoom"] != 6).astype(int)
         recording_gdf = recording_gdf.sort_values(
             ["outside_percentage", "_year", "_not_zoom6", "distance"],
@@ -628,8 +651,10 @@ class CyclomediaDownloader:
                     f"{direction}: outside {round(best['outside_percentage'], 2)}% "
                     f"(year {int(best['_year'])}, zoom {best['zoomlevels']}, {len(options)} options)"
                 )
-        self.last_candidates = recording_gdf.drop(columns=["_year", "_zoom", "_not_zoom6"]).copy()
-        
+        self.last_candidates = recording_gdf.drop(
+            columns=["_year", "_zoom", "_not_zoom6"]
+        ).copy()
+
         # print(self.last_candidates)
         recording_gdf = recording_gdf.drop_duplicates(
             subset="viewDirection", keep="first"
@@ -746,6 +771,21 @@ class CyclomediaDownloader:
         oblique_path = f"{self.oblique_tile_dir}/{imageid}.jpeg"
         if not os.path.exists(oblique_path):
             raise ValueError(f"Oblique image {imageid} not found, download it first.")
+
+        for i in range(60):
+
+            try:
+                with Image.open(oblique_path) as oblique_image:
+                    cropped_image = oblique_image.crop(
+                        (min_px_x, min_px_y, max_px_x, max_px_y)
+                    )
+                break
+
+            except OSError as e:
+                print(
+                    f"load errored {i} time(s)"
+                )  # unsure if this works, error was not replicatable
+                time.sleep(1000)
         oblique_image = Image.open(oblique_path)
         if min_px_x > max_px_x or min_px_y > max_px_y:
             logger.warning(
