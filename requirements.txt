@@ -1,9 +1,30 @@
+# Geodata en downloader
 cameratransform
 geopandas
-shapely
 owslib
+pyproj
 rasterio
-dotenv
-cameratransform 
+requests
+shapely
+
+# Data en plots
+jinja2
+matplotlib
 numpy
+pandas
+pillow
+scipy
+seaborn
+
+# Modellen
+# Op Windows installeert pip standaard torch zonder GPU-ondersteuning. Voor een NVIDIA-GPU eerst:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+scikit-learn
+torch
+torchvision
+transformers>=4.56,<5  # DINOv3 zit er pas in vanaf 4.56
+
+# Notebooks en configuratie
+ipykernel
 marimo
+python-dotenv
